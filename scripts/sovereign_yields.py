@@ -12,6 +12,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from html import unescape
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import NamedTuple
 from zoneinfo import ZoneInfo
@@ -51,6 +52,7 @@ SOURCES = {
         note='Rendement des titres d’État à 10 ans. Historique quotidien accumulé depuis la mise en service.'),
 }
 DAILY_STALE_DAYS = 10
+COUNTRYECONOMY_GR_URL = 'https://countryeconomy.com/bonds/greece'
 # Same official daily table, tried in order; the data service is the page's own JSON handler.
 GREEK_PAGES = [('en', SOURCES['GR']['url']),
                ('el', 'https://www.bankofgreece.gr/statistika/xrhmatopistwtikes-agores/titloi-ellhnikoy-dhmosioy')]
@@ -295,6 +297,67 @@ def check_greek_data_service(fresh, old, raw):
     if [col for col in range(14) if matches(col)] != [7]:
         raise ValueError('Ambiguous Greek data service column')
 
+class CountryeconomyTable(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.tables, self.table, self.row, self.cell = [], None, None, None
+        self.title, self.heading = [], False
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ('title', 'h1'):
+            self.heading = True
+        if tag == 'table':
+            self.table = []
+        elif tag == 'tr' and self.table is not None:
+            self.row = []
+        elif tag in ('th', 'td') and self.row is not None:
+            self.cell = []
+
+    def handle_data(self, data):
+        if self.heading:
+            self.title.append(data)
+        if self.cell is not None:
+            self.cell.append(data)
+
+    def handle_endtag(self, tag):
+        if tag in ('title', 'h1'):
+            self.heading = False
+        if tag in ('th', 'td') and self.cell is not None:
+            self.row.append(' '.join(''.join(self.cell).split()))
+            self.cell = None
+        elif tag == 'tr' and self.row is not None:
+            self.table.append(self.row)
+            self.row = None
+        elif tag == 'table' and self.table is not None:
+            self.tables.append(self.table)
+            self.table = None
+
+def parse_countryeconomy_greece(raw):
+    parser = CountryeconomyTable()
+    parser.feed(raw.decode('utf-8-sig'))
+    if not re.search(r'Greek Bonds\s*[-–]\s*10 Years\b', ' '.join(parser.title), re.I):
+        raise ValueError('Unexpected Countryeconomy country or maturity')
+    tables = [t for t in parser.tables if t and t[0] == ['Date', 'Yield', 'Ch.']]
+    if len(tables) != 1:
+        raise ValueError('Missing or ambiguous Countryeconomy daily yield table')
+    points = {}
+    for row in tables[0][1:]:
+        if len(row) != 3 or not re.fullmatch(r'\d{2}/\d{2}/\d{4}', row[0]) or not re.fullmatch(r'-?\d+(?:\.\d+)?\s*%', row[1]):
+            raise ValueError('Unexpected Countryeconomy observation')
+        day = datetime.strptime(row[0], '%m/%d/%Y').date().isoformat()
+        value = float(row[1].rstrip('%').strip())
+        if day in points and points[day] != value:
+            raise ValueError('Conflicting Countryeconomy duplicate')
+        points[day] = value
+    return list(points.items())
+
+def fetch_countryeconomy_greece(today, get=http_get):
+    raw = get(COUNTRYECONOMY_GR_URL, 'text/html', attempts=1)
+    points = validated(parse_countryeconomy_greece(raw), 'quotidienne', today)
+    if (today - date.fromisoformat(points[-1]['date'])).days > DAILY_STALE_DAYS:
+        raise ValueError('Stale Countryeconomy observations')
+    return Retrieved([(p['date'], p['value']) for p in points], COUNTRYECONOMY_GR_URL)
+
 def fetch_source(country):
     if country == 'GR':
         return fetch_greece()
@@ -321,7 +384,9 @@ def italian_history():
             points.extend((r['date'], r['yield_percent']) for r in rows if start <= r['date'] <= end)
     return points
 
-def collect(previous, fetcher=fetch_source, now=None):
+def collect(previous, fetcher=fetch_source, now=None, fallback=None):
+    if fallback is None and fetcher is fetch_source:
+        fallback = fetch_countryeconomy_greece
     now = now or datetime.now(timezone.utc)
     stamp = now.isoformat()
     data, metadata, failures = {}, {}, []
@@ -332,15 +397,58 @@ def collect(previous, fetcher=fetch_source, now=None):
         old = previous.get('data', {}).get(country, []) if old_meta.get('series') == src['series'] else []
         meta = {**src, 'checkedAt': stamp, 'lastSuccessAt': old_meta.get('lastSuccessAt') if old_meta.get('series') == src['series'] else None, 'status': 'ok'}
         retrieved_from = raw = None
+        fallback_dates = set(old_meta.get('countryeconomyDates', [])) if country == 'GR' else set()
+        official_old = [p for p in old if p['date'] not in fallback_dates]
+        if country == 'GR' and old_meta.get('countryeconomyCheckedAt'):
+            meta['countryeconomyCheckedAt'] = old_meta['countryeconomyCheckedAt']
+            meta['countryeconomyStatus'] = old_meta.get('countryeconomyStatus')
         try:
-            result = fetcher(country)
-            if isinstance(result, Retrieved):
-                result, retrieved_from, raw = result
-            fresh = validated(result, src['frequency'], now.date())
-            if old and fresh[-1]['date'] < old[-1]['date']:
-                raise ValueError('Source returned older data')
-            if retrieved_from == GREEK_DATA_URL:
-                check_greek_data_service(fresh, old, raw)
+            try:
+                result = fetcher(country)
+                if isinstance(result, Retrieved):
+                    result, retrieved_from, raw = result
+                fresh = validated(result, src['frequency'], now.date())
+                if official_old and fresh[-1]['date'] < official_old[-1]['date']:
+                    raise ValueError('Source returned older data')
+                if retrieved_from == GREEK_DATA_URL:
+                    check_greek_data_service(fresh, official_old, raw)
+                if country == 'GR':
+                    if (now.date() - date.fromisoformat(fresh[-1]['date'])).days > DAILY_STALE_DAYS:
+                        raise ValueError('Stale official Greek observations')
+                    meta['officialStatus'] = 'ok'
+            except Exception as official_error:
+                if country != 'GR' or fallback is None:
+                    raise
+                meta['officialStatus'] = 'error'
+                meta['officialError'] = describe(official_error)
+                checked = meta.get('countryeconomyCheckedAt')
+                if checked and now - datetime.fromisoformat(checked) < timedelta(hours=24):
+                    if (meta.get('countryeconomyStatus') == 'ok' and old
+                            and (now.date() - date.fromisoformat(old[-1]['date'])).days <= DAILY_STALE_DAYS):
+                        cached = {**old_meta, **meta, 'lastSuccessAt': old_meta.get('lastSuccessAt'),
+                                  'lastObservation': old[-1]['date'], 'retrievedFrom': old_meta.get('retrievedFrom')}
+                        cached.pop('error', None)
+                        cached['source'] = old_meta.get('source', src['source'])
+                        cached['note'] = old_meta.get('note', src['note'])
+                        return country, old, cached
+                    raise SourceUnavailable('Countryeconomy cooldown (24 hours); official source unavailable') from official_error
+                meta['countryeconomyCheckedAt'] = stamp
+                meta['countryeconomyStatus'] = 'error'
+                result = fallback(now.date())
+                fresh = validated(result.points, src['frequency'], now.date())
+                if result.url != COUNTRYECONOMY_GR_URL or (now.date() - date.fromisoformat(fresh[-1]['date'])).days > DAILY_STALE_DAYS:
+                    raise ValueError('Invalid or stale Countryeconomy fallback')
+                if old and fresh[-1]['date'] < old[-1]['date']:
+                    raise ValueError('Countryeconomy returned older data')
+                retrieved_from = result.url
+                # Never replace official observations or silently backfill their historical segment.
+                last_official = official_old[-1]['date'] if official_old else ''
+                fresh = [p for p in fresh if p['date'] > last_official]
+                fallback_dates.update(p['date'] for p in fresh)
+                meta['countryeconomyStatus'] = 'ok'
+            else:
+                if country == 'GR':
+                    fallback_dates.difference_update(p['date'] for p in fresh)
             # IT is an explicitly documented composite. Its frozen seed never
             # overlaps MTS dates; all other countries retain a single-source series.
             merged = dict(italian_history()) if country == 'IT' else {}
@@ -360,6 +468,15 @@ def collect(previous, fetcher=fetch_source, now=None):
             meta['error'] = type(exc).__name__ + ': ' + str(exc)[:200]
             if country == 'GR':
                 meta['retrievedFrom'] = old_meta.get('retrievedFrom') if old else None
+                fallback_dates = set(old_meta.get('countryeconomyDates', []))
+        if country == 'GR' and fallback_dates:
+            meta['countryeconomyDates'] = sorted(fallback_dates & {p['date'] for p in points})
+            meta['source'] = 'Banque de Grèce ; secours : Countryeconomy'
+            meta['note'] += ' Dates de secours listées dans countryeconomyDates ; les deux fournisseurs peuvent différer.'
+            if points and points[-1]['date'] in fallback_dates:
+                meta['latestObservationSource'] = 'Countryeconomy'
+            else:
+                meta['latestObservationSource'] = 'Banque de Grèce'
         meta['lastObservation'] = points[-1]['date'] if points else None
         if points and meta['status'] == 'ok':
             latest = date.fromisoformat(points[-1]['date'] + ('-01' if src['frequency'] == 'mensuelle' else ''))
@@ -375,7 +492,7 @@ def collect(previous, fetcher=fetch_source, now=None):
                 failures.append(country)
     frequencies = {m['frequency'] for m in metadata.values()}
     return dict(schemaVersion=1, maturity='10Y', frequency=next(iter(frequencies)) if len(frequencies) == 1 else 'mixte', mode='per_country',
-                source='Euronext/MTS, banques centrales ; historique Italie : Countryeconomy/Investing.com', fetchedAt=stamp,
+                source='Euronext/MTS, banques centrales ; Countryeconomy (secours Grèce si utilisé) ; historique Italie : Countryeconomy/Investing.com', fetchedAt=stamp,
                 data=data, countries=metadata), failures
 
 def main():
