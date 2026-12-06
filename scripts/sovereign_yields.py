@@ -4,12 +4,16 @@ import io
 import json
 import math
 import re
+import http.client
 import sys
+import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from html import unescape
 from pathlib import Path
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,7 +50,72 @@ SOURCES = {
         url='https://www.bankofgreece.gr/en/statistics/financial-markets-and-interest-rates/greek-government-securities',
         note='Rendement des titres d’État à 10 ans. Historique quotidien accumulé depuis la mise en service.'),
 }
+DAILY_STALE_DAYS = 10
+# Same official daily table, tried in order; the data service is the page's own JSON handler.
+GREEK_PAGES = [('en', SOURCES['GR']['url']),
+               ('el', 'https://www.bankofgreece.gr/statistika/xrhmatopistwtikes-agores/titloi-ellhnikoy-dhmosioy')]
+GREEK_DATA_URL = 'https://www.bankofgreece.gr/_layouts/15/Proxy/Proxy.svc/BondValues?lang=en'
+GREEK_LABELS = {
+    'en': dict(daily='Last 30 trading days', maturity='Maturity (Years)', dates={'Date', 'Month'},
+               price='Price', yield_='Yield (%)'),
+    'el': dict(daily='Τελευταίες 30 εργάσιμες ημέρες', maturity='Διάρκεια Τίτλου (Έτη)', dates={'Ημερομηνία', 'Μήνας'},
+               price='Τιμή', yield_='Απόδοση (%)'),
+}
+GREEK_MATURITIES = ['3', '5', '7', '10', '15', '20', '30']
+TRANSIENT_HTTP = {408, 425, 429, 500, 502, 503, 504}
 
+class Retrieved(NamedTuple):
+    points: list
+    url: str
+    raw: bytes | None = None
+
+class SourceUnavailable(RuntimeError):
+    pass
+
+def cell_text(fragment):
+    return re.sub(r'\s+', ' ', unescape(re.sub('<[^>]+>', '', fragment))).strip()
+
+def parse_greek_table(text):
+    """Read the 10-year yield column of the daily table, in English or Greek; fail closed."""
+    for labels in GREEK_LABELS.values():
+        tables = [t for t in re.findall(r'<table\b[^>]*>.*?</table>', text, re.S)
+                  if labels['maturity'] in cell_text(t) and labels['yield_'] in cell_text(t)]
+        if tables:
+            break
+    else:
+        raise ValueError('Greek yield table not found')
+    if len(tables) != 1:
+        raise ValueError('Ambiguous Greek yield tables')
+    table = tables[0]
+    head, _, body = table.partition('</thead>')
+    if labels['daily'] not in cell_text(head):
+        raise ValueError('Greek table is not the daily series')
+    header_rows = [[cell_text(c) for c in re.findall(r'<th\b[^>]*>(.*?)</th>', r, re.S)]
+                   for r in re.findall(r'<tr\b[^>]*>(.*?)</tr>', head, re.S)]
+    maturities = re.findall(r'<th colspan="2">\s*(\d+)\s*</th>', head)
+    if maturities != GREEK_MATURITIES:
+        raise ValueError('Greek table layout changed')
+    columns = [c for c in header_rows[-1] if c not in labels['dates']]
+    if not header_rows[-1] or header_rows[-1][0] not in labels['dates'] or columns != [labels['price'], labels['yield_']] * 7:
+        raise ValueError('Greek table columns changed')
+    points = []
+    for row in re.findall(r'<tr\b[^>]*>(.*?)</tr>', body, re.S):
+        cells = [cell_text(c) for c in re.findall(r'<td\b[^>]*>(.*?)</td>', row, re.S)]
+        if len(cells) == 15 and re.fullmatch(r'\d{2}/\d{2}/\d{4}', cells[0]):
+            points.append((datetime.strptime(cells[0], '%d/%m/%Y').date().isoformat(), cells[8]))
+    return points
+
+def parse_greek_data(raw):
+    """Daily rows of the page's data handler: 7 maturities x (price, yield), 10 years is the 4th pair."""
+    days = json.loads(raw.decode('utf-8-sig'))['data']['byDay']
+    if not isinstance(days, list) or not days:
+        raise ValueError('No Greek daily rows')
+    points = []
+    for item in days:
+        if not re.fullmatch(r'\d{2}/\d{2}/\d{4}', str(item.get('label'))) or len(item.get('values') or []) != 14:
+            raise ValueError('Unexpected Greek data layout')
+        points.append((datetime.strptime(item['label'], '%d/%m/%Y').date().isoformat(), item['values'][7]))
+    return points
 
 def parse(country, raw):
     src = SOURCES[country]
@@ -135,20 +204,8 @@ def parse(country, raw):
             raise ValueError('Unexpected Belgian maturity or frequency')
         return [(r['TIME_PERIOD'], r['OBS_VALUE']) for r in rows]
     if country == 'GR':
-        # Restrict parsing to the published maturity table; fail closed if it changes.
-        tables = re.findall(r'<table\b[^>]*>.*?</table>', text, re.S)
-        table = next(t for t in tables if 'Maturity (Years)' in t and 'Yield (%)' in t)
-        maturities = re.findall(r'<th colspan="2">(\d+)</th>', table)
-        if maturities != ['3', '5', '7', '10', '15', '20', '30']:
-            raise ValueError('Greek table layout changed')
-        points = []
-        for row in re.findall(r'<tr\b[^>]*>(.*?)</tr>', table, re.S):
-            cells = [unescape(re.sub('<[^>]+>', '', c)).strip() for c in re.findall(r'<td\b[^>]*>(.*?)</td>', row, re.S)]
-            if len(cells) == 15 and re.fullmatch(r'\d{2}/\d{2}/\d{4}', cells[0]):
-                points.append((datetime.strptime(cells[0], '%d/%m/%Y').date().isoformat(), cells[8]))
-        return points
+        return parse_greek_table(text)
     raise ValueError('Unsupported country')
-
 
 def validated(points, frequency, today):
     values = {}
@@ -170,8 +227,77 @@ def validated(points, frequency, today):
         raise ValueError('No valid observations')
     return [{'date': d, 'value': v} for d, v in sorted(values.items())]
 
+def http_get(url, accept, attempts=3, delays=(5, 20), sleep=time.sleep, opener=urllib.request.urlopen):
+    """Retry transient network failures only; a refusal such as HTTP 403 is final."""
+    req = urllib.request.Request(url, headers={'User-Agent': 'Visactu-official-yields/1.0', 'Accept': accept,
+                                               'Accept-Language': 'en,el;q=0.8'})
+    for attempt in range(attempts):
+        try:
+            with opener(req, timeout=30) as res:
+                raw = res.read(15_000_001)
+            if len(raw) > 15_000_000:
+                raise ValueError('Oversized response')
+            return raw
+        except urllib.error.HTTPError as exc:
+            if exc.code not in TRANSIENT_HTTP or attempt == attempts - 1:
+                raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException):
+            if attempt == attempts - 1:
+                raise
+        sleep(delays[min(attempt, len(delays) - 1)])
+
+def describe(exc):
+    if isinstance(exc, urllib.error.HTTPError):
+        return f'HTTP {exc.code}'
+    return f'{type(exc).__name__}: {str(exc)[:60]}'
+
+def fetch_greece(today=None, get=http_get):
+    """Query both language versions, keep the most recent valid table, then the data service as last resort."""
+    today = today or datetime.now(timezone.utc).date()
+    candidates, problems = [], []
+
+    def attempt(label, url, accept, parser):
+        try:
+            raw = get(url, accept)
+            points = validated(parser(raw), 'quotidienne', today)
+            if (today - date.fromisoformat(points[-1]['date'])).days > DAILY_STALE_DAYS:
+                raise ValueError(f"stale, last {points[-1]['date']}")
+            candidates.append(Retrieved([(p['date'], p['value']) for p in points], url, raw if url == GREEK_DATA_URL else None))
+            print(f'GR {label} {url}: ok, last {points[-1]["date"]}', file=sys.stderr)
+        except Exception as exc:
+            problems.append(f'{label} {describe(exc)}')
+            print(f'GR {label} {url}: {describe(exc)}', file=sys.stderr)
+
+    for label, url in GREEK_PAGES:
+        attempt(label, url, 'text/html', lambda raw: parse('GR', raw))
+    if not candidates:
+        attempt('data', GREEK_DATA_URL, 'application/json', parse_greek_data)
+    if not candidates:
+        raise SourceUnavailable('Banque de Grèce indisponible (' + '; '.join(problems) + ')')
+    return max(candidates, key=lambda c: c.points[-1][0])
+
+def check_greek_data_service(fresh, old, raw):
+    """The JSON lacks maturity labels: accept it only if it reproduces the verified stored 10-year values."""
+    stored = {p['date']: p['value'] for p in old}
+    overlap = [p for p in fresh if p['date'] in stored]
+    if (len(overlap) < 3 or len({p['value'] for p in overlap}) < 2
+            or max(stored, default='') not in {p['date'] for p in overlap}
+            or any(p['value'] != stored[p['date']] for p in overlap)):
+        raise ValueError('Greek data service does not match the verified 10-year series')
+    # The unlabelled service is only usable when position 7 is the unique match.
+    rows = json.loads(raw.decode('utf-8-sig'))['data']['byDay']
+    comparable = [r for r in rows if datetime.strptime(r['label'], '%d/%m/%Y').date().isoformat() in stored]
+    def matches(col):
+        try:
+            return all(float(str(r['values'][col]).replace(',', '.')) == stored[datetime.strptime(r['label'], '%d/%m/%Y').date().isoformat()] for r in comparable)
+        except (ValueError, TypeError):
+            return False
+    if [col for col in range(14) if matches(col)] != [7]:
+        raise ValueError('Ambiguous Greek data service column')
 
 def fetch_source(country):
+    if country == 'GR':
+        return fetch_greece()
     accept = 'application/json' if country == 'PT' else 'text/html' if country == 'IT' else 'text/csv,text/html;q=0.9,*/*;q=0.8'
     req = urllib.request.Request(SOURCES[country]['url'], headers={
         'User-Agent': 'Visactu-official-yields/1.0', 'Accept': accept})
@@ -180,7 +306,6 @@ def fetch_source(country):
     if len(raw) > 15_000_000:
         raise ValueError('Oversized response')
     return parse(country, raw)
-
 
 def italian_history():
     """Documented daily backfill; never overlap the MTS segment or interpolate."""
@@ -196,7 +321,6 @@ def italian_history():
             points.extend((r['date'], r['yield_percent']) for r in rows if start <= r['date'] <= end)
     return points
 
-
 def collect(previous, fetcher=fetch_source, now=None):
     now = now or datetime.now(timezone.utc)
     stamp = now.isoformat()
@@ -207,10 +331,16 @@ def collect(previous, fetcher=fetch_source, now=None):
         old_meta = previous.get('countries', {}).get(country, {})
         old = previous.get('data', {}).get(country, []) if old_meta.get('series') == src['series'] else []
         meta = {**src, 'checkedAt': stamp, 'lastSuccessAt': old_meta.get('lastSuccessAt') if old_meta.get('series') == src['series'] else None, 'status': 'ok'}
+        retrieved_from = raw = None
         try:
-            fresh = validated(fetcher(country), src['frequency'], now.date())
+            result = fetcher(country)
+            if isinstance(result, Retrieved):
+                result, retrieved_from, raw = result
+            fresh = validated(result, src['frequency'], now.date())
             if old and fresh[-1]['date'] < old[-1]['date']:
                 raise ValueError('Source returned older data')
+            if retrieved_from == GREEK_DATA_URL:
+                check_greek_data_service(fresh, old, raw)
             # IT is an explicitly documented composite. Its frozen seed never
             # overlaps MTS dates; all other countries retain a single-source series.
             merged = dict(italian_history()) if country == 'IT' else {}
@@ -218,6 +348,8 @@ def collect(previous, fetcher=fetch_source, now=None):
             merged.update({p['date']: p['value'] for p in fresh})
             points = validated(merged.items(), src['frequency'], now.date())
             meta['lastSuccessAt'] = stamp
+            if country == 'GR':
+                meta['retrievedFrom'] = retrieved_from or src['url']
         except Exception as exc:
             points = old
             # A failed first migration preserves honestly labelled monthly data.
@@ -226,10 +358,12 @@ def collect(previous, fetcher=fetch_source, now=None):
                 meta = {**old_meta, 'checkedAt': stamp, 'attemptedSource': src['source']}
             meta['status'] = 'error'
             meta['error'] = type(exc).__name__ + ': ' + str(exc)[:200]
+            if country == 'GR':
+                meta['retrievedFrom'] = old_meta.get('retrievedFrom') if old else None
         meta['lastObservation'] = points[-1]['date'] if points else None
         if points and meta['status'] == 'ok':
             latest = date.fromisoformat(points[-1]['date'] + ('-01' if src['frequency'] == 'mensuelle' else ''))
-            limit = 75 if src['frequency'] == 'mensuelle' else 10
+            limit = 75 if src['frequency'] == 'mensuelle' else DAILY_STALE_DAYS
             if (now.date() - latest).days > limit:
                 meta['status'] = 'stale'
         return country, points, meta
@@ -244,7 +378,6 @@ def collect(previous, fetcher=fetch_source, now=None):
                 source='Euronext/MTS, banques centrales ; historique Italie : Countryeconomy/Investing.com', fetchedAt=stamp,
                 data=data, countries=metadata), failures
 
-
 def main():
     previous = json.loads(OUTPUT.read_text()) if OUTPUT.exists() else {}
     snapshot, failures = collect(previous)
@@ -258,7 +391,6 @@ def main():
         print(c, m['lastObservation'], m['status'])
     # Publish last-good values/status before failing the workflow's final health check.
     return 2 if failures else 0
-
 
 if __name__ == '__main__':
     sys.exit(main())

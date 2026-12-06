@@ -1,0 +1,133 @@
+<table class="insuranceRecord__table">
+                            <thead class="cellsAlignCenter noBorderFirstCell">
+                                <tr v-if="!resultsReplaced">
+                                    <th>&nbsp;</th>
+                                    <th colspan="14">
+                                        Τελευταίες 30 εργάσιμες ημέρες
+                                    </th>
+                                </tr>
+                                <tr v-if="resultsReplaced && results.byDay.length">
+                                    <th>&nbsp;</th>
+                                    <th colspan="14">
+                                        Τελευταίες 30 εργάσιμες ημέρες
+                                    </th>
+                                </tr>
+                                <tr>
+                                    <th>&nbsp;</th>
+                                    <th colspan="14">
+                                        Διάρκεια Τίτλου (Έτη)
+                                    </th>
+                                </tr>
+                                <tr>
+                                    <th>&nbsp;</th>
+                                    <th colspan="2">3</th>
+                                    <th colspan="2">5</th>
+                                    <th colspan="2">7</th>
+                                    <th colspan="2">10</th>
+                                    <th colspan="2">15</th>
+                                    <th colspan="2">20</th>
+                                    <th colspan="2">30</th>
+                                </tr>
+                                <tr>
+                                    <th v-if="!resultsReplaced">Ημερομηνία</th>
+                                    <th v-if="resultsReplaced && results.byDay.length">Ημερομηνία</th>
+                                    <th v-if="resultsReplaced && !results.byDay.length">Μήνας</th>
+                                    <th>Τιμή</th>
+                                    <th>Απόδοση (%)</th>
+                                    <th>Τιμή</th>
+                                    <th>Απόδοση (%)</th>
+                                    <th>Τιμή</th>
+                                    <th>Απόδοση (%)</th>
+                                    <th>Τιμή</th>
+                                    <th>Απόδοση (%)</th>
+                                    <th>Τιμή</th>
+                                    <th>Απόδοση (%)</th>
+                                    <th>Τιμή</th>
+                                    <th>Απόδοση (%)</th>
+                                    <th>Τιμή</th>
+                                    <th>Απόδοση (%)</th>
+                                </tr>
+                            </thead>
+<tbody><tr>
+                                        <td>01/10/2026</td>
+                                        <td>100,76</td>
+                                        <td>3,54</td>
+                                        <td>86,68</td>
+                                        <td>3,91</td>
+                                        <td>98,82</td>
+                                        <td>4,11</td>
+                                        <td>91,10</td>
+                                        <td>4,53</td>
+                                        <td>97,78</td>
+                                        <td>4,62</td>
+                                        <td>93,85</td>
+                                        <td>4,77</td>
+                                        <td>86,16</td>
+                                        <td>5,06</td>
+                                    </tr><tr>
+                                        <td>30/09/2026</td>
+                                        <td>100,82</td>
+                                        <td>3,51</td>
+                                        <td>86,87</td>
+                                        <td>3,85</td>
+                                        <td>99,16</td>
+                                        <td>4,05</td>
+                                        <td>91,79</td>
+                                        <td>4,43</td>
+                                        <td>98,55</td>
+                                        <td>4,53</td>
+                                        <td>94,89</td>
+                                        <td>4,67</td>
+                                        <td>87,75</td>
+                                        <td>4,95</td>
+                                    </tr><tr>
+                                        <td>29/09/2026</td>
+                                        <td>100,77</td>
+                                        <td>3,53</td>
+                                        <td>86,76</td>
+                                        <td>3,88</td>
+                                        <td>99,05</td>
+                                        <td>4,07</td>
+                                        <td>91,61</td>
+                                        <td>4,46</td>
+                                        <td>98,31</td>
+                                        <td>4,56</td>
+                                        <td>94,58</td>
+                                        <td>4,70</td>
+                                        <td>87,34</td>
+                                        <td>4,98</td>
+                                    </tr><tr>
+                                        <td>28/09/2026</td>
+                                        <td>100,69</td>
+                                        <td>3,57</td>
+                                        <td>86,60</td>
+                                        <td>3,92</td>
+                                        <td>98,96</td>
+                                        <td>4,09</td>
+                                        <td>91,52</td>
+                                        <td>4,47</td>
+                                        <td>98,34</td>
+                                        <td>4,56</td>
+                                        <td>94,64</td>
+                                        <td>4,70</td>
+                                        <td>87,73</td>
+                                        <td>4,95</td>
+                                    </tr><tr>
+                                    <td class="headCell alignCenter" colspan="15">Μέσες μηνιαίες τιμές και αποδόσεις</td>
+                                </tr><tr>
+                                    <td>Σεπτέμβριος 2026</td>
+                                    <td>101,20</td>
+                                    <td>3,36</td>
+                                    <td>87,47</td>
+                                    <td>3,67</td>
+                                    <td>100,25</td>
+                                    <td>3,85</td>
+                                    <td>93,32</td>
+                                    <td>4,23</td>
+                                    <td>100,42</td>
+                                    <td>4,33</td>
+                                    <td>96,75</td>
+                                    <td>4,50</td>
+                                    <td>89,92</td>
+                                    <td>4,79</td>
+                                </tr></tbody></table>
