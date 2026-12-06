@@ -1,0 +1,46 @@
+name: Diagnostic Countryeconomy Greece
+on:
+  push:
+    branches: ['diagnostic/countryeconomy-gr']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check public daily table without publishing data
+        run: |
+          python3 - <<'PY'
+          import urllib.request
+          from html.parser import HTMLParser
+          from datetime import datetime
+          import re
+          class Tables(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.rows=[]; self.row=None; self.cell=None
+              def handle_starttag(self, tag, attrs):
+                  if tag=='tr': self.row=[]
+                  if tag in ('td','th') and self.row is not None: self.cell=[]
+              def handle_data(self, data):
+                  if self.cell is not None: self.cell.append(data)
+              def handle_endtag(self, tag):
+                  if tag in ('td','th') and self.cell is not None:
+                      self.row.append(''.join(self.cell).strip()); self.cell=None
+                  if tag=='tr' and self.row is not None:
+                      self.rows.append(self.row); self.row=None
+          url='https://countryeconomy.com/bonds/greece'
+          req=urllib.request.Request(url,headers={'User-Agent':'Visactu-official-yields/1.0','Accept':'text/html'})
+          with urllib.request.urlopen(req,timeout=35) as res:
+              print('HTTP',res.status)
+              body=res.read(4_000_001)
+          if len(body)>4_000_000: raise ValueError('Oversized response')
+          p=Tables(); p.feed(body.decode('utf-8'))
+          dates=[]
+          for row in p.rows:
+              if len(row)>=2 and re.fullmatch(r'\d{2}/\d{2}/\d{4}',row[0]) and re.fullmatch(r'-?\d+(?:\.\d+)?\s*%',row[1]):
+                  dates.append(datetime.strptime(row[0],'%m/%d/%Y').date())
+          if not dates: raise ValueError('No dated yield rows found')
+          print('Daily rows:',len(set(dates)),'latest date:',max(dates))
+          PY
