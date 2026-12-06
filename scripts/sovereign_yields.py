@@ -342,8 +342,14 @@ def parse_countryeconomy_greece(raw):
         raise ValueError('Missing or ambiguous Countryeconomy daily yield table')
     points = {}
     for row in tables[0][1:]:
-        if len(row) != 3 or not re.fullmatch(r'\d{2}/\d{2}/\d{4}', row[0]) or not re.fullmatch(r'-?\d+(?:\.\d+)?\s*%', row[1]):
-            raise ValueError('Unexpected Countryeconomy observation')
+        # The table can include navigation/footer rows or extra change-icon cells.
+        # Only rows with the explicit daily date and percentage columns are observations.
+        if not row or not re.fullmatch(r'\d{2}/\d{2}/\d{4}', row[0]):
+            if row and re.match(r'\d{1,4}[/.-]\d{1,2}', row[0]):
+                raise ValueError('Malformed Countryeconomy observation date')
+            continue
+        if len(row) < 2 or not re.fullmatch(r'-?\d+(?:\.\d+)?\s*%', row[1]):
+            raise ValueError('Unexpected Countryeconomy yield column')
         day = datetime.strptime(row[0], '%m/%d/%Y').date().isoformat()
         value = float(row[1].rstrip('%').strip())
         if day in points and points[day] != value:
