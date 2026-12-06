@@ -353,5 +353,64 @@ class GreekCollectorTests(unittest.TestCase):
                 self.assertNotIn('retrievedFrom', result['countries'][c])
                 self.assertEqual(result['countries'][c]['url'], SOURCES[c]['url'])
 
+class CountryeconomyFallbackTests(unittest.TestCase):
+    def test_parser(self):
+        from sovereign_yields import parse_countryeconomy_greece
+        html = b'<h1>Greek Bonds - 10 Years</h1><table><tr><th>Date</th><th>Yield</th><th>Ch.</th></tr><tr><td>12/04/2026</td><td>4.10%</td><td>-0.04</td></tr></table>'
+        self.assertEqual(parse_countryeconomy_greece(html), [('2026-12-04', 4.1)])
+        for old, new in [(b'10 Years', b'5 Years'), (b'4.10%', b'4.10'), (b'Greek Bonds', b'Italian Bonds')]:
+            with self.assertRaises(ValueError):
+                parse_countryeconomy_greece(html.replace(old, new))
+
+    def test_fallback_rate_limit_and_official_recovery(self):
+        from sovereign_yields import COUNTRYECONOMY_GR_URL
+        from datetime import timedelta
+        previous = GreekCollectorTests().previous_until_26_november()
+        calls = []
+        def fallback(today):
+            calls.append(today)
+            return Retrieved([('2026-11-26', 9.0), ('2026-12-03', 4.14)], COUNTRYECONOMY_GR_URL)
+        def unavailable(c):
+            if c == 'GR':
+                raise TimeoutError('official unavailable')
+            return GreekCollectorTests().others(c)
+        r, failures = collect(previous, unavailable, DEC, fallback)
+        self.assertNotIn('GR', failures)
+        self.assertEqual(r['data']['GR'][-2]['value'], 4.16)
+        self.assertEqual(r['countries']['GR']['countryeconomyDates'], ['2026-12-03'])
+        self.assertEqual(r['countries']['GR']['officialStatus'], 'error')
+        cached, failures = collect(r, unavailable, DEC + timedelta(hours=23), fallback)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(cached['countries']['GR']['lastSuccessAt'], r['countries']['GR']['lastSuccessAt'])
+        self.assertEqual(cached['countries']['GR']['source'], r['countries']['GR']['source'])
+        self.assertNotIn('GR', failures)
+        r2, _ = collect(cached, unavailable, DEC + timedelta(hours=24), fallback)
+        self.assertEqual(len(calls), 2)
+        def recovered(c):
+            return [('2026-12-03', 4.15)] if c == 'GR' else GreekCollectorTests().others(c)
+        r3, failures = collect(r2, recovered, DEC + timedelta(hours=25), fallback)
+        self.assertNotIn('GR', failures)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(r3['data']['GR'][-1]['value'], 4.15)
+        self.assertNotIn('countryeconomyDates', r3['countries']['GR'])
+
+    def test_failed_fallback_is_also_throttled(self):
+        from datetime import timedelta
+        calls = []
+        def fallback(today):
+            calls.append(today)
+            raise TimeoutError('fallback unavailable')
+        def unavailable(c):
+            if c == 'GR':
+                raise TimeoutError('official unavailable')
+            return GreekCollectorTests().others(c)
+        previous = GreekCollectorTests().previous_until_26_november()
+        r, failures = collect(previous, unavailable, DEC, fallback)
+        self.assertIn('GR', failures)
+        r2, failures = collect(r, unavailable, DEC + timedelta(hours=1), fallback)
+        self.assertIn('GR', failures)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(r2['data']['GR'], previous['data']['GR'])
+
 if __name__ == '__main__':
     unittest.main()
