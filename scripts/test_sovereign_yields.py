@@ -358,6 +358,8 @@ class CountryeconomyFallbackTests(unittest.TestCase):
         from sovereign_yields import parse_countryeconomy_greece
         html = b'<h1>Greek Bonds - 10 Years</h1><table><tr><th>Date</th><th>Yield</th><th>Ch.</th></tr><tr><td>12/04/2026</td><td>4.10%</td><td>-0.04</td></tr></table>'
         self.assertEqual(parse_countryeconomy_greece(html), [('2026-12-04', 4.1)])
+        extra = html.replace(b'<td>-0.04</td>', b'<td></td><td>-0.04</td>').replace(b'</table>', b'<tr><td colspan="3">Previous month</td></tr></table>')
+        self.assertEqual(parse_countryeconomy_greece(extra), [('2026-12-04', 4.1)])
         for old, new in [(b'10 Years', b'5 Years'), (b'4.10%', b'4.10'), (b'Greek Bonds', b'Italian Bonds')]:
             with self.assertRaises(ValueError):
                 parse_countryeconomy_greece(html.replace(old, new))
