@@ -4,7 +4,7 @@ import unittest
 import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
-from sovereign_yields import (GREEK_DATA_URL, GREEK_PAGES, SOURCES, Retrieved, collect, fetch_greece,
+from sovereign_yields import (BE_ACCEPT, GREEK_DATA_URL, GREEK_PAGES, SOURCES, Retrieved, collect, fetch_belgium, fetch_greece,
                               http_get, parse, parse_greek_data, validated, check_greek_data_service)
 
 NOW = datetime(2026, 10, 6, tzinfo=timezone.utc)
@@ -413,6 +413,195 @@ class CountryeconomyFallbackTests(unittest.TestCase):
         self.assertIn('GR', failures)
         self.assertEqual(len(calls), 1)
         self.assertEqual(r2['data']['GR'], previous['data']['GR'])
+
+class Response(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+BE_RECENT = [('2026-12-17', '4.16'), ('2026-12-18', '4.21'), ('2026-12-21', '4.25'), ('2026-12-22', '4.3'), ('2026-12-23', '4.33')]
+INCIDENT = datetime(2026, 12, 25, 17, 29, 37, tzinfo=timezone.utc)
+
+def be(name):
+    return (FIXTURES / name).read_bytes()
+
+class BelgianParserTests(unittest.TestCase):
+    def test_historical_csv_and_official_variants(self):
+        self.assertEqual(parse('BE', be('BE.csv')), [('2021-01-04', '-0.37'), ('2021-01-05', '-0.36'), ('2021-01-06', '-0.33')])
+        for name in ('BE.recent.csv', 'BE.bom_spaces.csv', 'BE.reordered.csv', 'BE.xml'):
+            with self.subTest(name=name):
+                self.assertEqual(parse('BE', be(name)), BE_RECENT)
+
+    def test_semicolon_with_french_decimal_comma(self):
+        points = parse('BE', be('BE.semicolon.csv'))
+        self.assertEqual(points[-1], ('2026-12-23', '4,33'))
+        values = validated(points, 'quotidienne', INCIDENT.date())
+        self.assertEqual([p['value'] for p in values], [4.16, 4.21, 4.25, 4.3, 4.33])
+
+    def assertRefused(self, raw, message):
+        with self.assertRaises(ValueError) as ctx:
+            parse('BE', raw)
+        self.assertIn(message, str(ctx.exception))
+
+    def test_missing_required_columns_are_explicit(self):
+        raw = be('BE.recent.csv').decode()
+        no_freq = '\n'.join(','.join(c for i, c in enumerate(l.split(',')) if i != 1) for l in raw.splitlines()).encode()
+        self.assertRefused(no_freq, 'missing CSV columns FREQ')
+        self.assertRefused(raw.replace('OBS_VALUE', 'VALUE').encode(), 'missing CSV columns OBS_VALUE')
+        self.assertRefused(raw.replace('TIME_PERIOD', 'DATE').encode(), 'missing CSV columns TIME_PERIOD')
+
+    def test_wrong_frequency_maturity_type_or_dataflow(self):
+        raw = be('BE.recent.csv')
+        for before, after, message in [(b',D,10Y,', b',M,10Y,', 'FREQ=M'), (b',10Y,', b',5Y,', 'IROLOBE2_MATUR=5Y'),
+                                       (b',10Y,F,', b',10Y,X,', 'IROLOBE2_TYPE=X'), (b',D,10Y,', b',,10Y,', 'missing dimension FREQ'),
+                                       (b'DF_IROLOBE2(1.0)', b'DF_IROLOBE2(2.0)', 'unexpected dataflow')]:
+            with self.subTest(after=after):
+                self.assertRefused(raw.replace(before, after, 1), message)
+        xml = be('BE.xml')
+        for before, after, message in [(b'value="D"', b'value="M"', 'FREQ=M'), (b'value="10Y"', b'value="5Y"', 'IROLOBE2_MATUR=5Y'),
+                                       (b'id="IROLOBE2_TYPE" value="F"', b'id="IROLOBE2_TYPE" value="X"', 'IROLOBE2_TYPE=X'),
+                                       (b'<generic:Value id="FREQ" value="D" />', b'', 'missing dimension FREQ'),
+                                       (b'version="1.0" />', b'version="2.0" />', 'unexpected dataflow'),
+                                       (b'id="TIME_PERIOD" value="2026-12-23"', b'id="TIME" value="2026-12-23"', 'without TIME_PERIOD')]:
+            with self.subTest(xml=after):
+                self.assertRefused(xml.replace(before, after), message)
+
+    def test_html_empty_error_and_unknown_formats(self):
+        self.assertRefused(be('BE.maintenance.html'), 'HTML page')
+        self.assertRefused(b'<html><body>Maintenance</body></html>', 'HTML page')
+        self.assertRefused(b'', 'empty response')
+        self.assertRefused(b'\xef\xbb\xbf  \n', 'empty response')
+        self.assertRefused(be('BE.error.xml'), 'SDMX error document: 500 Internal Server Error')
+        self.assertRefused(b'NoRecordsFound', 'missing CSV columns')
+        self.assertRefused(b'<?xml version="1.0"?><Other/>', 'unrecognised XML')
+        self.assertRefused(b'<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "b">]><x>&a;</x>', 'DOCTYPE/ENTITY')
+        self.assertRefused(b'<message:GenericData', 'invalid XML')
+        self.assertRefused(be('BE.recent.csv').splitlines()[0], 'CSV without observations')
+
+    def test_invalid_values_and_future_date(self):
+        raw = be('BE.recent.csv')
+        for value in (b'NaN', b'inf', b'abc', b'1000'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                validated(parse('BE', raw.replace(b',4.33,', b',' + value + b',')), 'quotidienne', INCIDENT.date())
+        with self.assertRaises(ValueError):
+            validated(parse('BE', raw.replace(b'2026-12-23', b'2027-01-04')), 'quotidienne', INCIDENT.date())
+        missing = validated(parse('BE', raw.replace(b',4.33,', b',,')), 'quotidienne', INCIDENT.date())
+        self.assertEqual(missing[-1], {'date': '2026-12-22', 'value': 4.3})
+
+class BelgianCollectionTests(unittest.TestCase):
+    def published(self):
+        """Published JSON of 25 Dec 2026 (BE complete; other countries reduced to their last 30 points)."""
+        return json.loads((FIXTURES / '10y-2026-12-25.json').read_text())
+
+    def before_incident(self):
+        previous = self.published()
+        meta = previous['countries']['BE']
+        meta.pop('error')
+        meta.update(status='ok', checkedAt=meta['lastSuccessAt'])
+        return previous
+
+    def others(self, previous, day='2026-12-24'):
+        def fetch(c):
+            pts = [(p['date'], p['value']) for p in previous['data'][c]]
+            if pts[-1][0] < day:
+                pts.append((day, round(pts[-1][1] + 0.01, 4)))
+            return pts
+        return fetch
+
+    def test_25_december_incident_preserves_belgium_and_updates_others(self):
+        previous = self.before_incident()
+        raw = be('BE.recent.csv').decode()
+        no_freq = '\n'.join(','.join(c for i, c in enumerate(l.split(',')) if i != 1) for l in raw.splitlines()).encode()
+        others = self.others(previous)
+        fetcher = lambda c: fetch_belgium(lambda url, accept: no_freq) if c == 'BE' else others(c)
+        result, failures = collect(previous, fetcher, INCIDENT)
+        self.assertEqual(failures, ['BE'])
+        self.assertEqual(result['data']['BE'], previous['data']['BE'])
+        self.assertEqual(len(result['data']['BE']), 1490)
+        self.assertEqual(result['data']['BE'][-1], {'date': '2026-12-23', 'value': 4.33})
+        meta = result['countries']['BE']
+        self.assertEqual(meta['status'], 'error')
+        self.assertTrue(meta['error'].startswith('ValueError: BE: unrecognised format, missing CSV columns FREQ'))
+        self.assertEqual(meta['lastSuccessAt'], '2026-12-23T17:44:49.685419+00:00')
+        self.assertEqual(meta['lastObservation'], '2026-12-23')
+        self.assertEqual(meta['checkedAt'], INCIDENT.isoformat())
+        for c in ('FR', 'DE', 'IT', 'ES', 'PT', 'GR'):
+            with self.subTest(country=c):
+                self.assertEqual(result['countries'][c]['status'], 'ok')
+                self.assertEqual(result['countries'][c]['lastSuccessAt'], INCIDENT.isoformat())
+                self.assertGreaterEqual(result['data'][c][-1]['date'], '2026-12-24')
+        self.assertEqual(result['data']['FR'][-1], {'date': '2026-12-24', 'value': 4.666})
+
+        recovery_day = datetime(2026, 12, 28, 11, 0, tzinfo=timezone.utc)
+        new = be('BE.recent.csv') + b'BE2:DF_IROLOBE2(1.0),D,10Y,F,2026-12-24,4.35,A,2\r\n'
+        recovered, failures = collect(result, lambda c: fetch_belgium(lambda url, accept: new) if c == 'BE' else others(c), recovery_day)
+        self.assertNotIn('BE', failures)
+        points = recovered['data']['BE']
+        self.assertEqual(points[:-1], previous['data']['BE'])
+        self.assertEqual(points[-1], {'date': '2026-12-24', 'value': 4.35})
+        self.assertEqual(len(points), len({p['date'] for p in points}))
+        meta = recovered['countries']['BE']
+        self.assertEqual((meta['status'], meta['lastSuccessAt'], meta['lastObservation']), ('ok', recovery_day.isoformat(), '2026-12-24'))
+        self.assertNotIn('error', meta)
+
+    def test_valid_run_without_new_quote_clears_error(self):
+        previous = self.published()
+        result, failures = collect(previous, lambda c: parse('BE', be('BE.xml')) if c == 'BE' else self.others(previous)(c), INCIDENT)
+        self.assertNotIn('BE', failures)
+        self.assertEqual(result['data']['BE'], previous['data']['BE'])
+        self.assertEqual(result['countries']['BE']['status'], 'ok')
+        self.assertNotIn('error', result['countries']['BE'])
+        self.assertEqual(result['countries']['BE']['lastSuccessAt'], INCIDENT.isoformat())
+        late, _ = collect(previous, lambda c: parse('BE', be('BE.xml')) if c == 'BE' else self.others(previous)(c),
+                          datetime(2027, 1, 6, tzinfo=timezone.utc))
+        self.assertEqual(late['countries']['BE']['status'], 'stale')
+
+    def test_older_source_is_refused(self):
+        previous = self.before_incident()
+        result, failures = collect(previous, lambda c: parse('BE', be('BE.csv')) if c == 'BE' else self.others(previous)(c), INCIDENT)
+        self.assertEqual(failures, ['BE'])
+        self.assertIn('Source returned older data', result['countries']['BE']['error'])
+        self.assertEqual(result['data']['BE'], previous['data']['BE'])
+
+    def opener_for(self, errors, body):
+        calls = []
+        def opener(req, timeout):
+            calls.append(req.get_header('Accept'))
+            if errors:
+                raise errors.pop(0)
+            return Response(body)
+        return opener, calls
+
+    def test_transient_network_failure_then_success_requests_sdmx_csv(self):
+        sleeps = []
+        opener, calls = self.opener_for([urllib.error.URLError('reset'), urllib.error.HTTPError('u', 503, 'busy', {}, None)], be('BE.recent.csv'))
+        points = fetch_belgium(lambda url, accept: http_get(url, accept, sleep=sleeps.append, opener=opener))
+        self.assertEqual(points, BE_RECENT)
+        self.assertEqual(calls, [BE_ACCEPT] * 3)
+        self.assertEqual(BE_ACCEPT, 'application/vnd.sdmx.data+csv;version=1.0.0')
+        self.assertEqual(sleeps, [5, 20])
+
+    def test_definitive_network_failure_preserves_all_data(self):
+        previous = self.before_incident()
+        opener, calls = self.opener_for([urllib.error.URLError('down')] * 3, b'')
+        fetch = lambda c: fetch_belgium(lambda url, accept: http_get(url, accept, sleep=lambda s: None, opener=opener)) if c == 'BE' else self.others(previous)(c)
+        result, failures = collect(previous, fetch, INCIDENT)
+        self.assertEqual((failures, len(calls)), (['BE'], 3))
+        self.assertEqual(result['data']['BE'], previous['data']['BE'])
+        meta = result['countries']['BE']
+        self.assertEqual((meta['status'], meta['lastSuccessAt'], meta['checkedAt']),
+                         ('error', previous['countries']['BE']['lastSuccessAt'], INCIDENT.isoformat()))
+        self.assertTrue(meta['error'].startswith('URLError'))
+
+    def test_other_countries_parsers_are_unchanged(self):
+        expected = {'FR': ('2026-10-02', 4.899), 'DE': ('2026-09-03', 3.36), 'ES': ('2026-09-03', 3.794), 'IT': ('2026-10-06', 4.524),
+                    'PT': ('2026-10-05', 4.0), 'GR': ('2026-10-01', 4.53)}
+        for c, last in expected.items():
+            suffix = '.json' if c == 'PT' else '.html' if c in ('GR', 'IT') else '.csv'
+            points = validated(parse(c, (FIXTURES / (c + suffix)).read_bytes()), 'quotidienne', NOW.date())
+            self.assertEqual((points[-1]['date'], points[-1]['value']), last)
 
 if __name__ == '__main__':
     unittest.main()

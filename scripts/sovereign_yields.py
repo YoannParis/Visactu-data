@@ -9,6 +9,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from html import unescape
@@ -201,13 +202,104 @@ def parse(country, raw):
                 points.append((f'{year}-{months[month]:02d}-{day}', r[col]))
         return points
     if country == 'BE':
-        rows = list(csv.DictReader(io.StringIO(text)))
-        if not rows or any((r['FREQ'], r['IROLOBE2_MATUR'], r['IROLOBE2_TYPE']) != ('D', '10Y', 'F') for r in rows):
-            raise ValueError('Unexpected Belgian maturity or frequency')
-        return [(r['TIME_PERIOD'], r['OBS_VALUE']) for r in rows]
+        return parse_belgian(text)
     if country == 'GR':
         return parse_greek_table(text)
     raise ValueError('Unsupported country')
+
+BE_ACCEPT = 'application/vnd.sdmx.data+csv;version=1.0.0'
+BE_DATAFLOW = ('BE2', 'DF_IROLOBE2', '1.0')
+BE_KEY = {'FREQ': 'D', 'IROLOBE2_MATUR': '10Y', 'IROLOBE2_TYPE': 'F'}
+BE_CSV_FIELDS = (*BE_KEY, 'TIME_PERIOD', 'OBS_VALUE')
+SDMX_NS = {'message': 'http://www.sdmx.org/resources/sdmxml/schemas/v2_1/message',
+           'generic': 'http://www.sdmx.org/resources/sdmxml/schemas/v2_1/data/generic',
+           'common': 'http://www.sdmx.org/resources/sdmxml/schemas/v2_1/common'}
+
+def check_belgian_key(key, where):
+    missing = [k for k in BE_KEY if not key.get(k)]
+    if missing:
+        raise ValueError(f'BE: missing dimension {",".join(missing)} ({where})')
+    wrong = [f'{k}={key[k]}' for k, v in BE_KEY.items() if key[k] != v]
+    if wrong:
+        raise ValueError(f'BE: unexpected series {",".join(wrong)} ({where}); expected D.10Y.F')
+
+def parse_belgian(text):
+    """Official NBB SDMX response for BE2:DF_IROLOBE2(1.0)/D.10Y.F, as SDMX-CSV or SDMX-ML GenericData."""
+    body = text.lstrip('\ufeff').strip()
+    if not body:
+        raise ValueError('BE: empty response')
+    head = body[:2000].lower()
+    if '<html' in head or '<!doctype html' in head or '<body' in head:
+        raise ValueError('BE: HTML page received instead of SDMX data')
+    if body.startswith('<'):
+        return parse_belgian_xml(body)
+    return parse_belgian_csv(body)
+
+def parse_belgian_csv(body):
+    header = body.splitlines()[0]
+    best = None
+    for sep in (',', ';'):
+        fields = [f.strip().lstrip('\ufeff').strip() for f in next(csv.reader([header], delimiter=sep))]
+        missing = [f for f in BE_CSV_FIELDS if f not in fields]
+        if best is None or len(missing) < len(best[2]):
+            best = (sep, fields, missing)
+    sep, fields, missing = best
+    if missing:
+        raise ValueError(f'BE: unrecognised format, missing CSV columns {",".join(missing)} (header: {header[:80]!r})')
+    if len(set(fields)) != len(fields):
+        raise ValueError('BE: duplicated CSV columns')
+    reader = csv.reader(io.StringIO(body), delimiter=sep)
+    next(reader)
+    points = []
+    for line, values in enumerate(reader, start=2):
+        if not any(v.strip() for v in values):
+            continue
+        if len(values) != len(fields):
+            raise ValueError(f'BE: CSV line {line} has {len(values)} fields instead of {len(fields)}')
+        row = {f: v.strip() for f, v in zip(fields, values)}
+        if 'DATAFLOW' in row and row['DATAFLOW'] != 'BE2:DF_IROLOBE2(1.0)':
+            raise ValueError(f'BE: unexpected dataflow {row["DATAFLOW"]!r} (line {line})')
+        check_belgian_key(row, f'line {line}')
+        if not row['TIME_PERIOD']:
+            raise ValueError(f'BE: missing TIME_PERIOD (line {line})')
+        points.append((row['TIME_PERIOD'], row['OBS_VALUE']))
+    if not points:
+        raise ValueError('BE: CSV without observations')
+    return points
+
+def parse_belgian_xml(body):
+    if re.search(r'<!(DOCTYPE|ENTITY)', body, re.I):
+        raise ValueError('BE: XML with DOCTYPE/ENTITY refused')
+    try:
+        root = ET.fromstring(body.encode('utf-8'))
+    except ET.ParseError as exc:
+        raise ValueError(f'BE: invalid XML ({exc})') from None
+    local = root.tag.rpartition('}')[2]
+    if local == 'Error':
+        messages = [' '.join((m.get('code', ''), ' '.join(t.text or '' for t in m.iter() if t.tag.endswith('}Text')))).strip()
+                    for m in root.iter() if m.tag.endswith('}ErrorMessage')]
+        raise ValueError(f'BE: SDMX error document: {"; ".join(messages)[:120] or "no message"}')
+    if root.tag != f'{{{SDMX_NS["message"]}}}GenericData':
+        raise ValueError(f'BE: unrecognised XML document {local!r}')
+    for ref in root.iterfind('message:Header/message:Structure/common:StructureUsage/Ref', SDMX_NS):
+        found = (ref.get('agencyID'), ref.get('id'), ref.get('version'))
+        if found != BE_DATAFLOW:
+            raise ValueError(f'BE: unexpected dataflow {":".join(str(f) for f in found)}')
+    series = root.findall('message:DataSet/generic:Series', SDMX_NS)
+    if len(series) != 1:
+        raise ValueError(f'BE: {len(series)} series received instead of 1')
+    key = {v.get('id'): v.get('value') for v in series[0].iterfind('generic:SeriesKey/generic:Value', SDMX_NS)}
+    check_belgian_key(key, 'SeriesKey')
+    points = []
+    for n, obs in enumerate(series[0].iterfind('generic:Obs', SDMX_NS), start=1):
+        dim = obs.find('generic:ObsDimension', SDMX_NS)
+        if dim is None or dim.get('id') != 'TIME_PERIOD' or not dim.get('value'):
+            raise ValueError(f'BE: observation {n} without TIME_PERIOD')
+        value = obs.find('generic:ObsValue', SDMX_NS)
+        points.append((dim.get('value'), '' if value is None else value.get('value', '')))
+    if not points:
+        raise ValueError('BE: XML without observations')
+    return points
 
 def validated(points, frequency, today):
     values = {}
@@ -367,6 +459,8 @@ def fetch_countryeconomy_greece(today, get=http_get):
 def fetch_source(country):
     if country == 'GR':
         return fetch_greece()
+    if country == 'BE':
+        return fetch_belgium()
     accept = 'application/json' if country == 'PT' else 'text/html' if country == 'IT' else 'text/csv,text/html;q=0.9,*/*;q=0.8'
     req = urllib.request.Request(SOURCES[country]['url'], headers={
         'User-Agent': 'Visactu-official-yields/1.0', 'Accept': accept})
@@ -375,6 +469,9 @@ def fetch_source(country):
     if len(raw) > 15_000_000:
         raise ValueError('Oversized response')
     return parse(country, raw)
+
+def fetch_belgium(get=http_get):
+    return parse('BE', get(SOURCES['BE']['url'], BE_ACCEPT))
 
 def italian_history():
     """Documented daily backfill; never overlap the MTS segment or interpolate."""

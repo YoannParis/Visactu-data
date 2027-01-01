@@ -1,0 +1,2 @@
+<?xml version="1.0" encoding="utf-8"?>
+<message:Error xmlns:message="http://www.sdmx.org/resources/sdmxml/schemas/v2_1/message" xmlns:common="http://www.sdmx.org/resources/sdmxml/schemas/v2_1/common"><message:ErrorMessage code="500"><common:Text xml:lang="en">Internal Server Error</common:Text></message:ErrorMessage></message:Error>
