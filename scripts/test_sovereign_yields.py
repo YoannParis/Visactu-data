@@ -37,6 +37,41 @@ class FakeGet:
         return response
 
 class CollectorTests(unittest.TestCase):
+    def italian_snapshot(self, dates):
+        return {'countries': {'IT': {'series': SOURCES['IT']['series']}},
+                'data': {'IT': [{'date': day, 'value': 4.372} for day in dates]}}
+
+    def test_mts_replay_and_equal_open_sessions(self):
+        previous = self.italian_snapshot(['2026-12-23', '2026-12-25', '2026-12-30', '2027-01-01'])
+        def fetch(c):
+            return [('2026-12-30', '4.372'), ('2027-01-01', '4.372')] if c == 'IT' else self.fixture(c)
+        result, failures = collect(previous, fetch, datetime(2027, 1, 2, tzinfo=timezone.utc))
+        self.assertNotIn('IT', failures)
+        self.assertEqual(result['countries']['IT']['lastObservation'], '2026-12-30')
+        self.assertEqual(result['data']['IT'][-2:], self.italian_snapshot(['2026-12-23', '2026-12-30'])['data']['IT'])
+
+    def test_mts_closed_snapshot(self):
+        previous = self.italian_snapshot(['2026-12-30'])
+        for day in ('2026-12-31', '2027-01-01', '2027-01-02'):
+            with self.subTest(day=day):
+                def fetch(c):
+                    return [(day, '4.9')] if c == 'IT' else self.fixture(c)
+                result, failures = collect(previous, fetch, datetime(2027, 1, 2, tzinfo=timezone.utc))
+                self.assertNotIn('IT', failures)
+                self.assertEqual(result['countries']['IT']['lastObservation'], '2026-12-30')
+                self.assertIsNone(result['countries']['IT']['lastSuccessAt'])
+
+    def test_mts_outage_cleans_cache_only_after_switch(self):
+        previous = self.italian_snapshot(['2025-12-25', '2026-12-30', '2027-01-01'])
+        def fetch(c):
+            if c == 'IT':
+                raise OSError('offline')
+            return self.fixture(c)
+        result, failures = collect(previous, fetch, datetime(2027, 1, 2, tzinfo=timezone.utc))
+        self.assertIn('IT', failures)
+        self.assertEqual(result['data']['IT'], previous['data']['IT'][:-1])
+        self.assertEqual(result['countries']['IT']['lastObservation'], '2026-12-30')
+
     def fixture(self, c):
         suffix = '.json' if c == 'PT' else '.html' if c in ('GR', 'IT') else '.csv'
         return parse(c, (FIXTURES / (c + suffix)).read_bytes())
