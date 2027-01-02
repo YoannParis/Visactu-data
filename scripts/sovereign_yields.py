@@ -390,6 +390,24 @@ def italian_history():
             points.extend((r['date'], r['yield_percent']) for r in rows if start <= r['date'] <= end)
     return points
 
+# MTS Cash, 14 markets (including Italy), trading calendar, page 2.
+# https://www.mtsmarkets.com/en/resources/trading-and-settlement-calendars
+# Review each December before the next year's first collection.
+MTS_CLOSED = frozenset({
+    '2026-12-24', '2026-12-25', '2026-12-31',
+    '2027-01-01', '2027-03-26', '2027-03-29', '2027-12-24', '2027-12-31',
+})
+
+
+def italian_sessions(points):
+    # A timestamp at 17:30 can be a holiday replay. Never filter the
+    # earlier Countryeconomy/Investing history by the MTS calendar.
+    start = SOURCES['IT']['segments'][-1]['start']
+    return [p for p in points if p['date'] < start or (
+        p['date'] not in MTS_CLOSED and date.fromisoformat(p['date']).weekday() < 5
+    )]
+
+
 def collect(previous, fetcher=fetch_source, now=None, fallback=None):
     if fallback is None and fetcher is fetch_source:
         fallback = fetch_countryeconomy_greece
@@ -401,6 +419,9 @@ def collect(previous, fetcher=fetch_source, now=None, fallback=None):
         src = SOURCES[country]
         old_meta = previous.get('countries', {}).get(country, {})
         old = previous.get('data', {}).get(country, []) if old_meta.get('series') == src['series'] else []
+        if country == 'IT':
+            # Clean before both the freshness check and the error fallback.
+            old = italian_sessions(old)
         meta = {**src, 'checkedAt': stamp, 'lastSuccessAt': old_meta.get('lastSuccessAt') if old_meta.get('series') == src['series'] else None, 'status': 'ok'}
         retrieved_from = raw = None
         fallback_dates = set(old_meta.get('countryeconomyDates', [])) if country == 'GR' else set()
@@ -414,7 +435,11 @@ def collect(previous, fetcher=fetch_source, now=None, fallback=None):
                 if isinstance(result, Retrieved):
                     result, retrieved_from, raw = result
                 fresh = validated(result, src['frequency'], now.date())
-                if official_old and fresh[-1]['date'] < official_old[-1]['date']:
+                if country == 'IT':
+                    fresh = italian_sessions(fresh)
+                    if not fresh and not old:
+                        raise ValueError('No valid MTS trading session')
+                if official_old and fresh and fresh[-1]['date'] < official_old[-1]['date']:
                     raise ValueError('Source returned older data')
                 if retrieved_from == GREEK_DATA_URL:
                     check_greek_data_service(fresh, official_old, raw)
@@ -461,7 +486,8 @@ def collect(previous, fetcher=fetch_source, now=None, fallback=None):
             merged.update({p['date']: p['value'] for p in old})
             merged.update({p['date']: p['value'] for p in fresh})
             points = validated(merged.items(), src['frequency'], now.date())
-            meta['lastSuccessAt'] = stamp
+            if country != 'IT' or fresh:
+                meta['lastSuccessAt'] = stamp
             if country == 'GR':
                 meta['retrievedFrom'] = retrieved_from or src['url']
         except Exception as exc:
